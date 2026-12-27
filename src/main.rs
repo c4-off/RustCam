@@ -5,7 +5,10 @@ mod stream;
 mod v4l2;
 
 use config::{AppConfig, CameraFacing, ConnectionMode, PixelFormat, Rotation};
-use effects::{ColorConfig, ShaderEffect};
+use effects::{
+    hsv_to_rgb_f32, ColorConfig, ColorWheel, GradePreset, GradingMode, SelectiveColor,
+    ShaderEffect, SplineCurve, SELECTIVE_BANDS,
+};
 use eframe::egui;
 use std::sync::{Arc, Mutex};
 use stream::{start_stream, ConnectionState, StreamHandle, StreamStats};
@@ -30,6 +33,9 @@ struct RustCamApp {
     preview_texture: Option<egui::TextureHandle>,
     stream_handle: Option<StreamHandle>,
     v4l2_apply_msg: Option<String>,
+    selected_color_band: Option<usize>,
+    selected_curve_channel: usize,
+    dragged_curve_point: Option<usize>,
 }
 
 fn is_virtual_device(dev: &V4l2DeviceInfo) -> bool {
@@ -72,6 +78,9 @@ impl RustCamApp {
             preview_texture: None,
             stream_handle: None,
             v4l2_apply_msg: None,
+            selected_color_band: None,
+            selected_curve_channel: 0,
+            dragged_curve_point: None,
         }
     }
 
@@ -485,15 +494,196 @@ impl eframe::App for RustCamApp {
 
                     ui.add_space(6.0);
 
-                    // --- Effects & Color Correction (ЦК) ---
+                    // --- DaVinci Resolve Style Color Grading & Shaders ---
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Effects & Color (ЦК)").strong());
-                            if ui.small_button("Reset").clicked() {
+                            ui.label(egui::RichText::new("DaVinci Color Grading").strong());
+                            if ui.small_button("Reset All").clicked() {
                                 self.config.color = ColorConfig::default();
                             }
                         });
 
+                        egui::ComboBox::from_label("Look Preset")
+                            .selected_text("Choose preset...")
+                            .show_ui(ui, |ui| {
+                                for preset in GradePreset::ALL {
+                                    if ui.selectable_label(false, preset.label()).clicked() {
+                                        self.config.color.apply_preset(preset);
+                                    }
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            ui.label("Mode:");
+                            ui.selectable_value(
+                                &mut self.config.color.grading_mode,
+                                GradingMode::Wheels,
+                                "Wheels",
+                            );
+                            ui.selectable_value(
+                                &mut self.config.color.grading_mode,
+                                GradingMode::Curves,
+                                "Curves",
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        match self.config.color.grading_mode {
+                            GradingMode::Wheels => {
+                                ui.columns(2, |cols| {
+                                    draw_color_wheel(&mut cols[0], "Lift (Shadows)", &mut self.config.color.lift);
+                                    draw_color_wheel(&mut cols[1], "Gamma (Midtones)", &mut self.config.color.gamma);
+                                });
+                                ui.add_space(4.0);
+                                ui.columns(2, |cols| {
+                                    draw_color_wheel(&mut cols[0], "Gain (Highlights)", &mut self.config.color.gain);
+                                    draw_color_wheel(&mut cols[1], "Offset (Global)", &mut self.config.color.offset);
+                                });
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Selective Color").small().strong());
+                                    if ui.small_button("Reset All").clicked() {
+                                        self.config.color.selective = [SelectiveColor::default(); 8];
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, &(name, _, rgb)) in SELECTIVE_BANDS.iter().enumerate() {
+                                        let is_sel = self.selected_color_band == Some(idx);
+                                        let is_edited = !self.config.color.selective[idx].is_neutral();
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(24.0, 24.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.clicked() {
+                                            self.selected_color_band = if is_sel { None } else { Some(idx) };
+                                        }
+                                        let resp = resp.on_hover_text(name);
+                                        if ui.is_rect_visible(rect) {
+                                            let p = ui.painter();
+                                            let c = rect.center();
+                                            let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                            p.circle_filled(c, 9.0, fill);
+                                            if is_sel {
+                                                p.circle_stroke(
+                                                    c,
+                                                    11.5,
+                                                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                                                );
+                                            } else if resp.hovered() {
+                                                p.circle_stroke(
+                                                    c,
+                                                    11.0,
+                                                    egui::Stroke::new(1.2_f32, egui::Color32::LIGHT_GRAY),
+                                                );
+                                            }
+                                            if is_edited {
+                                                p.circle_filled(
+                                                    c + egui::vec2(7.0, -7.0),
+                                                    3.0,
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+
+                                if let Some(idx) = self.selected_color_band {
+                                    let (name, base_hue, rgb) = SELECTIVE_BANDS[idx];
+                                    let band = &mut self.config.color.selective[idx];
+                                    ui.group(|ui| {
+                                        draw_selective_color_wheel(ui, name, base_hue, rgb, band);
+                                    });
+                                }
+                            }
+                            GradingMode::Curves => {
+                                let channels = [
+                                    ("Y (Luma)", egui::Color32::WHITE),
+                                    ("R", egui::Color32::from_rgb(235, 80, 80)),
+                                    ("G", egui::Color32::from_rgb(80, 220, 100)),
+                                    ("B", egui::Color32::from_rgb(85, 145, 255)),
+                                ];
+                                ui.horizontal(|ui| {
+                                    for (idx, &(lbl, col)) in channels.iter().enumerate() {
+                                        let active = self.selected_curve_channel == idx;
+                                        let text = egui::RichText::new(lbl).color(col);
+                                        if ui.selectable_label(active, text).clicked() {
+                                            self.selected_curve_channel = idx;
+                                            self.dragged_curve_point = None;
+                                        }
+                                    }
+                                    if ui.small_button("↺").on_hover_text("Reset curve").clicked() {
+                                        let curve = match self.selected_curve_channel {
+                                            1 => &mut self.config.color.curve_r,
+                                            2 => &mut self.config.color.curve_g,
+                                            3 => &mut self.config.color.curve_b,
+                                            _ => &mut self.config.color.curve_y,
+                                        };
+                                        *curve = SplineCurve::default();
+                                        self.dragged_curve_point = None;
+                                    }
+                                });
+                                let line_col = channels[self.selected_curve_channel].1;
+                                let curve = match self.selected_curve_channel {
+                                    1 => &mut self.config.color.curve_r,
+                                    2 => &mut self.config.color.curve_g,
+                                    3 => &mut self.config.color.curve_b,
+                                    _ => &mut self.config.color.curve_y,
+                                };
+                                draw_curves_editor(
+                                    ui,
+                                    curve,
+                                    line_col,
+                                    &mut self.dragged_curve_point,
+                                );
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Primaries").small().strong());
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.contrast, 0.2..=2.0)
+                                .text("Contrast"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.pivot, 0.05..=0.95)
+                                .text("Pivot"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.saturation, 0.0..=2.0)
+                                .text("Saturation"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.color_boost, -1.0..=1.0)
+                                .text("Color Boost"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.temperature, -1.0..=1.0)
+                                .text("Temp"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.tint, -1.0..=1.0)
+                                .text("Tint"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.shadows, -1.0..=1.0)
+                                .text("Shadows"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.highlights, -1.0..=1.0)
+                                .text("Highlights"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.hue, -180.0..=180.0)
+                                .text("Hue")
+                                .suffix("°"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.config.color.vignette, 0.0..=1.0)
+                                .text("Vignette"),
+                        );
+
+                        ui.separator();
                         egui::ComboBox::from_label("Shader / FX")
                             .selected_text(self.config.color.effect.label())
                             .show_ui(ui, |ui| {
@@ -508,43 +698,13 @@ impl eframe::App for RustCamApp {
 
                         if self.config.color.effect != ShaderEffect::None {
                             ui.add(
-                                egui::Slider::new(&mut self.config.color.effect_intensity, 0.0..=1.0)
-                                    .text("FX Strength"),
+                                egui::Slider::new(
+                                    &mut self.config.color.effect_intensity,
+                                    0.0..=1.0,
+                                )
+                                .text("FX Strength"),
                             );
                         }
-
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.exposure, -2.0..=2.0)
-                                .text("Exposure"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.brightness, -0.6..=0.6)
-                                .text("Brightness"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.contrast, 0.2..=2.5)
-                                .text("Contrast"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.saturation, 0.0..=2.5)
-                                .text("Saturation"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.gamma, 0.3..=2.5)
-                                .text("Gamma"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.temperature, -1.0..=1.0)
-                                .text("Temp (Warm/Cool)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.tint, -1.0..=1.0)
-                                .text("Tint (G/M)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.config.color.vignette, 0.0..=1.0)
-                                .text("Vignette"),
-                        );
                     });
                 });
             });
@@ -624,6 +784,384 @@ impl eframe::App for RustCamApp {
 
         self.sync_config_if_changed();
     }
+}
+
+fn draw_color_wheel(ui: &mut egui::Ui, label: &str, wheel: &mut ColorWheel) {
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(label).small().strong());
+            if ui.small_button("↺").on_hover_text("Reset wheel").clicked() {
+                *wheel = ColorWheel::default();
+            }
+        });
+
+        let size = 98.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click_and_drag());
+        let center = rect.center();
+        let radius = size * 0.46;
+
+        if response.double_clicked() {
+            wheel.x = 0.0;
+            wheel.y = 0.0;
+        } else if response.dragged() || response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let mut dx = (pos.x - center.x) / radius;
+                let mut dy = (pos.y - center.y) / radius;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1.0 {
+                    dx /= len;
+                    dy /= len;
+                }
+                wheel.x = dx;
+                wheel.y = dy;
+            }
+        }
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let mut mesh = egui::epaint::Mesh::default();
+            let segs = 36usize;
+            let rings = 3usize;
+            let center_idx = 0u32;
+            mesh.colored_vertex(center, egui::Color32::from_gray(45));
+
+            for r_i in 1..=rings {
+                let r_frac = r_i as f32 / rings as f32;
+                let r_px = radius * r_frac;
+                for s_i in 0..segs {
+                    let angle = (s_i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let hue = angle / std::f32::consts::TAU;
+                    let (fr, fg, fb) = hsv_to_rgb_f32(hue, r_frac * 0.9, 0.92);
+                    let col = egui::Color32::from_rgb(
+                        (fr * 255.0) as u8,
+                        (fg * 255.0) as u8,
+                        (fb * 255.0) as u8,
+                    );
+                    let px = center.x + angle.cos() * r_px;
+                    let py = center.y - angle.sin() * r_px;
+                    mesh.colored_vertex(egui::pos2(px, py), col);
+                }
+            }
+
+            for s_i in 0..segs {
+                let next_s = (s_i + 1) % segs;
+                mesh.add_triangle(center_idx, 1 + s_i as u32, 1 + next_s as u32);
+                for r_i in 1..rings {
+                    let base0 = 1 + (r_i - 1) * segs;
+                    let base1 = 1 + r_i * segs;
+                    let a = (base0 + s_i) as u32;
+                    let b = (base0 + next_s) as u32;
+                    let c = (base1 + s_i) as u32;
+                    let d = (base1 + next_s) as u32;
+                    mesh.add_triangle(a, b, d);
+                    mesh.add_triangle(a, d, c);
+                }
+            }
+
+            painter.add(egui::Shape::mesh(mesh));
+            painter.circle_stroke(
+                center,
+                radius,
+                egui::Stroke::new(1.2, egui::Color32::from_gray(90)),
+            );
+
+            // Crosshair
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(110)),
+            );
+            painter.line_segment(
+                [center - egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 5.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(110)),
+            );
+
+            // Handle dot
+            let dot = egui::pos2(center.x + wheel.x * radius, center.y + wheel.y * radius);
+            painter.circle_filled(dot, 5.0, egui::Color32::WHITE);
+            painter.circle_stroke(dot, 5.0, egui::Stroke::new(1.5, egui::Color32::BLACK));
+        }
+
+        ui.add(
+            egui::Slider::new(&mut wheel.master, -1.0..=1.0)
+                .show_value(false)
+                .text("Lum"),
+        );
+    });
+}
+
+fn draw_selective_color_wheel(
+    ui: &mut egui::Ui,
+    name: &str,
+    base_hue_deg: f32,
+    swatch_rgb: [u8; 3],
+    band: &mut SelectiveColor,
+) {
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let swatch = egui::Color32::from_rgb(swatch_rgb[0], swatch_rgb[1], swatch_rgb[2]);
+            ui.colored_label(swatch, egui::RichText::new(format!("● {name}")).strong());
+            if ui.small_button("↺").on_hover_text("Reset color").clicked() {
+                *band = SelectiveColor::default();
+            }
+        });
+
+        let size = 116.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click_and_drag());
+        let center = rect.center();
+        let radius = size * 0.46;
+
+        let mut wx = (band.hue_shift / 60.0).clamp(-1.0, 1.0);
+        let mut wy = (-band.saturation).clamp(-1.0, 1.0);
+
+        if response.double_clicked() {
+            band.hue_shift = 0.0;
+            band.saturation = 0.0;
+            wx = 0.0;
+            wy = 0.0;
+        } else if response.dragged() || response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let mut dx = (pos.x - center.x) / radius;
+                let mut dy = (pos.y - center.y) / radius;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1.0 {
+                    dx /= len;
+                    dy /= len;
+                }
+                wx = dx;
+                wy = dy;
+                band.hue_shift = dx * 60.0;
+                band.saturation = -dy;
+            }
+        }
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let mut mesh = egui::epaint::Mesh::default();
+            let segs = 36usize;
+            let rings = 3usize;
+            let (cr, cg, cb) = hsv_to_rgb_f32(base_hue_deg / 360.0, 0.55, 0.85);
+            mesh.colored_vertex(
+                center,
+                egui::Color32::from_rgb((cr * 255.0) as u8, (cg * 255.0) as u8, (cb * 255.0) as u8),
+            );
+
+            for r_i in 1..=rings {
+                let r_frac = r_i as f32 / rings as f32;
+                let r_px = radius * r_frac;
+                for s_i in 0..segs {
+                    let angle = (s_i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let ux = angle.cos() * r_frac;
+                    let uy = -angle.sin() * r_frac;
+                    let h = ((base_hue_deg + ux * 60.0) / 360.0).rem_euclid(1.0);
+                    let sat = (0.55 - uy * 0.45).clamp(0.05, 1.0);
+                    let (fr, fg, fb) = hsv_to_rgb_f32(h, sat, 0.90);
+                    let col = egui::Color32::from_rgb(
+                        (fr * 255.0) as u8,
+                        (fg * 255.0) as u8,
+                        (fb * 255.0) as u8,
+                    );
+                    let px = center.x + angle.cos() * r_px;
+                    let py = center.y - angle.sin() * r_px;
+                    mesh.colored_vertex(egui::pos2(px, py), col);
+                }
+            }
+
+            for s_i in 0..segs {
+                let next_s = (s_i + 1) % segs;
+                mesh.add_triangle(0, 1 + s_i as u32, 1 + next_s as u32);
+                for r_i in 1..rings {
+                    let base0 = 1 + (r_i - 1) * segs;
+                    let base1 = 1 + r_i * segs;
+                    let a = (base0 + s_i) as u32;
+                    let b = (base0 + next_s) as u32;
+                    let c = (base1 + s_i) as u32;
+                    let d = (base1 + next_s) as u32;
+                    mesh.add_triangle(a, b, d);
+                    mesh.add_triangle(a, d, c);
+                }
+            }
+
+            painter.add(egui::Shape::mesh(mesh));
+            painter.circle_stroke(
+                center,
+                radius,
+                egui::Stroke::new(1.2_f32, egui::Color32::from_gray(90)),
+            );
+
+            // Crosshair
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(120)),
+            );
+            painter.line_segment(
+                [center - egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 5.0)],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(120)),
+            );
+
+            let dot = egui::pos2(center.x + wx * radius, center.y + wy * radius);
+            painter.circle_filled(dot, 5.0, egui::Color32::WHITE);
+            painter.circle_stroke(dot, 5.0, egui::Stroke::new(1.5_f32, egui::Color32::BLACK));
+        }
+
+        ui.add(egui::Slider::new(&mut band.luminance, -1.0..=1.0).text("Lum"));
+        ui.add(
+            egui::Slider::new(&mut band.range, 15.0..=90.0)
+                .text("Range")
+                .suffix("°"),
+        );
+    });
+}
+
+fn draw_curves_editor(
+    ui: &mut egui::Ui,
+    curve: &mut SplineCurve,
+    line_color: egui::Color32,
+    dragged_idx: &mut Option<usize>,
+) {
+    let width = ui.available_width().clamp(200.0, 270.0);
+    let height = 180.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+
+    let to_screen = |nx: f32, ny: f32| -> egui::Pos2 {
+        egui::pos2(
+            rect.left() + nx * rect.width(),
+            rect.bottom() - ny * rect.height(),
+        )
+    };
+    let to_norm = |pos: egui::Pos2| -> (f32, f32) {
+        (
+            ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+            ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0),
+        )
+    };
+
+    // Handle right-click to delete interior point
+    if response.secondary_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if let Some((idx, _)) = curve
+                .points
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i > 0 && *i + 1 < curve.points.len())
+                .min_by(|(_, a), (_, b)| {
+                    let da = to_screen(a.0, a.1).distance(pos);
+                    let db = to_screen(b.0, b.1).distance(pos);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                if to_screen(curve.points[idx].0, curve.points[idx].1).distance(pos) < 14.0 {
+                    curve.points.remove(idx);
+                    *dragged_idx = None;
+                }
+            }
+        }
+    }
+
+    if response.drag_started() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let nearest = curve
+                .points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = to_screen(a.0, a.1).distance(pos);
+                    let db = to_screen(b.0, b.1).distance(pos);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some((idx, pt)) = nearest {
+                if to_screen(pt.0, pt.1).distance(pos) <= 12.0 {
+                    *dragged_idx = Some(idx);
+                } else {
+                    let (nx, ny) = to_norm(pos);
+                    curve.points.push((nx, ny));
+                    curve.sort_points();
+                    let new_idx = curve
+                        .points
+                        .iter()
+                        .position(|p| (p.0 - nx).abs() < 1e-4 && (p.1 - ny).abs() < 1e-4);
+                    *dragged_idx = new_idx;
+                }
+            }
+        }
+    }
+
+    if response.dragged() {
+        if let (Some(idx), Some(pos)) = (*dragged_idx, response.interact_pointer_pos()) {
+            if idx < curve.points.len() {
+                let (nx, ny) = to_norm(pos);
+                let last = curve.points.len() - 1;
+                if idx == 0 {
+                    curve.points[0].1 = ny;
+                } else if idx == last {
+                    curve.points[last].1 = ny;
+                } else {
+                    let min_x = (curve.points[idx - 1].0 + 0.005).min(0.995);
+                    let max_x = (curve.points[idx + 1].0 - 0.005).max(min_x);
+                    curve.points[idx] = (nx.clamp(min_x, max_x), ny);
+                }
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        *dragged_idx = None;
+    }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 22, 26));
+        p.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(65)),
+        );
+
+        // 4x4 grid
+        for i in 1..4 {
+            let f = i as f32 / 4.0;
+            p.line_segment(
+                [to_screen(f, 0.0), to_screen(f, 1.0)],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(38)),
+            );
+            p.line_segment(
+                [to_screen(0.0, f), to_screen(1.0, f)],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(38)),
+            );
+        }
+        // Diagonal reference
+        p.line_segment(
+            [to_screen(0.0, 0.0), to_screen(1.0, 1.0)],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(58)),
+        );
+
+        // Sampled spline polyline
+        let steps = 64usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let x = s as f32 / steps as f32;
+            let y = curve.evaluate(x);
+            pts.push(to_screen(x, y));
+        }
+        p.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(2.0_f32, line_color),
+        ));
+
+        // Control points
+        for &(px, py) in &curve.points {
+            let sp = to_screen(px, py);
+            p.circle_filled(sp, 4.5, line_color);
+            p.circle_stroke(sp, 4.5, egui::Stroke::new(1.2_f32, egui::Color32::BLACK));
+        }
+    }
+    ui.label(
+        egui::RichText::new("Click: add/drag point | Right-click: remove")
+            .small()
+            .weak(),
+    );
 }
 
 fn main() -> eframe::Result<()> {

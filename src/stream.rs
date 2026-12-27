@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, ConnectionMode, PixelFormat, Rotation};
-use crate::effects::apply_effects_rgb;
+use crate::effects::{apply_shaders_and_vignette, BakedColorLut, ColorConfig};
 use crate::protocol::{read_packet, write_packet, MsgType, SetConfigPayload, TelemetryPayload};
 use crate::v4l2::{NegotiatedFormat, V4l2Output};
 use egui::ColorImage;
@@ -216,8 +216,8 @@ fn run_stream_worker(
                         let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
                         return handle_connected(
                             s,
-                            &mut current_cfg,
-                            &mut v4l2,
+                            current_cfg,
+                            v4l2,
                             cmd_rx,
                             stop_flag,
                             stats,
@@ -254,8 +254,8 @@ fn run_stream_worker(
 
     handle_connected(
         stream,
-        &mut current_cfg,
-        &mut v4l2,
+        current_cfg,
+        v4l2,
         cmd_rx,
         stop_flag,
         stats,
@@ -267,8 +267,8 @@ fn run_stream_worker(
 #[allow(clippy::too_many_arguments)]
 fn handle_connected(
     mut reader: TcpStream,
-    current_cfg: &mut AppConfig,
-    v4l2: &mut V4l2Output,
+    current_cfg: AppConfig,
+    mut v4l2: V4l2Output,
     cmd_rx: mpsc::Receiver<StreamCommand>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
@@ -284,7 +284,7 @@ fn handle_connected(
         return;
     };
 
-    if let Err(e) = send_config_packet(&mut writer, current_cfg, false) {
+    if let Err(e) = send_config_packet(&mut writer, &current_cfg, false) {
         set_state(
             &stats,
             ConnectionState::Error(format!("Failed to send initial config: {e}")),
@@ -428,6 +428,130 @@ fn handle_connected(
 
     let mut frame_counter: u64 = 0;
 
+    // Dedicated Color Grading + Preview + V4L2 output thread so grading runs in parallel with JPEG decoding.
+    struct GradedJob {
+        rgb: Vec<u8>,
+        w: u32,
+        h: u32,
+        raw_jpeg: Option<Vec<u8>>,
+        frame_idx: u64,
+    }
+    let grade_slot: Arc<Mutex<Option<GradedJob>>> = Arc::new(Mutex::new(None));
+    let grade_signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+    let grade_slot_worker = Arc::clone(&grade_slot);
+    let grade_signal_worker = Arc::clone(&grade_signal);
+    let stop_for_grader = Arc::clone(&stop_flag);
+    let cfg_for_grader = Arc::clone(&cfg_shared);
+    let stats_for_grader = Arc::clone(&stats);
+    let preview_for_grader = Arc::clone(&preview_image);
+
+    let grader_init_cfg = current_cfg.clone();
+
+    let grader_handle = thread::spawn(move || {
+        let mut cached_lut: Option<(ColorConfig, BakedColorLut)> = None;
+        let mut current_v4l2_cfg = grader_init_cfg;
+
+        while !stop_for_grader.load(Ordering::Relaxed) {
+            let job_opt = {
+                let (lock, cvar) = &*grade_signal_worker;
+                let mut ready = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*ready && !stop_for_grader.load(Ordering::Relaxed) {
+                    ready = match cvar.wait_timeout(ready, Duration::from_millis(200)) {
+                        Ok((g, _)) => g,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                }
+                *ready = false;
+                grade_slot_worker.lock().ok().and_then(|mut s| s.take())
+            };
+
+            let Some(mut job) = job_opt else {
+                continue;
+            };
+
+            let cfg_snap = cfg_for_grader
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| current_v4l2_cfg.clone());
+
+            // Reopen V4L2 if device or format changed
+            if cfg_snap.v4l2_format != current_v4l2_cfg.v4l2_format
+                || cfg_snap.v4l2_device != current_v4l2_cfg.v4l2_device
+                || cfg_snap.width != current_v4l2_cfg.width
+                || cfg_snap.height != current_v4l2_cfg.height
+            {
+                current_v4l2_cfg = cfg_snap.clone();
+                if let Ok(new_v4l2) = V4l2Output::open(
+                    &cfg_snap.v4l2_device,
+                    cfg_snap.width,
+                    cfg_snap.height,
+                    cfg_snap.v4l2_format,
+                ) {
+                    v4l2 = new_v4l2;
+                    if let Ok(mut s) = stats_for_grader.lock() {
+                        s.negotiated_v4l2 = Some(v4l2.negotiated.clone());
+                    }
+                }
+            }
+
+            if !cfg_snap.color.is_identity() {
+                if cfg_snap.color.has_grading() {
+                    let lut = match &cached_lut {
+                        Some((prev_cfg, lut)) if *prev_cfg == cfg_snap.color => lut,
+                        _ => {
+                            let new_lut = BakedColorLut::bake(&cfg_snap.color);
+                            cached_lut = Some((cfg_snap.color.clone(), new_lut));
+                            &cached_lut.as_ref().unwrap().1
+                        }
+                    };
+                    lut.apply_rgb_parallel(&mut job.rgb);
+                }
+                apply_shaders_and_vignette(
+                    &mut job.rgb,
+                    job.w,
+                    job.h,
+                    &cfg_snap.color,
+                    job.frame_idx,
+                );
+            }
+
+            if cfg_snap.show_preview {
+                let need_preview = preview_for_grader
+                    .try_lock()
+                    .map(|p| p.is_none())
+                    .unwrap_or(false);
+                if need_preview {
+                    let color_img =
+                        ColorImage::from_rgb([job.w as usize, job.h as usize], &job.rgb);
+                    if let Ok(mut p) = preview_for_grader.lock() {
+                        *p = Some(color_img);
+                    }
+                }
+            }
+
+            if v4l2.negotiated.format == PixelFormat::Mjpeg {
+                if let Some(raw) = job.raw_jpeg {
+                    let _ = v4l2.write_raw(&raw);
+                } else if let Some(rgb_buf) =
+                    image::RgbImage::from_raw(job.w, job.h, job.rgb)
+                {
+                    let mut jpeg_buf = Vec::new();
+                    let mut enc =
+                        JpegEncoder::new_with_quality(&mut jpeg_buf, cfg_snap.quality);
+                    if enc.encode_image(&rgb_buf).is_ok() {
+                        let _ = v4l2.write_raw(&jpeg_buf);
+                    }
+                }
+            } else {
+                let _ = v4l2.write_rgb(&job.rgb);
+            }
+        }
+    });
+
     while !stop_flag.load(Ordering::Relaxed) {
         let jpeg_opt = {
             let (lock, cvar) = &*frame_signal;
@@ -455,37 +579,32 @@ fn handle_connected(
             .map(|g| g.clone())
             .unwrap_or_else(|_| current_cfg.clone());
 
-        // Reopen V4L2 if device or format changed
-        if cfg_snap.v4l2_format != current_cfg.v4l2_format
-            || cfg_snap.v4l2_device != current_cfg.v4l2_device
-            || cfg_snap.width != current_cfg.width
-            || cfg_snap.height != current_cfg.height
-        {
-            *current_cfg = cfg_snap.clone();
-            if let Ok(new_v4l2) = V4l2Output::open(
-                &cfg_snap.v4l2_device,
-                cfg_snap.width,
-                cfg_snap.height,
-                cfg_snap.v4l2_format,
-            ) {
-                *v4l2 = new_v4l2;
-                if let Ok(mut s) = stats.lock() {
-                    s.negotiated_v4l2 = Some(v4l2.negotiated.clone());
-                }
-            }
-        }
-
         let no_transform =
             cfg_snap.rotation == Rotation::Deg0 && !cfg_snap.flip_h && !cfg_snap.flip_v;
         let no_effects = cfg_snap.color.is_identity();
 
+        let (target_w, target_h, is_mjpeg) = stats
+            .lock()
+            .ok()
+            .and_then(|s| s.negotiated_v4l2.as_ref().map(|n| (n.width, n.height, n.format == PixelFormat::Mjpeg)))
+            .unwrap_or((cfg_snap.width, cfg_snap.height, cfg_snap.v4l2_format == PixelFormat::Mjpeg));
+
         // Fast path: raw MJPEG passthrough when preview is off & no transform & no effects
-        if v4l2.negotiated.format == PixelFormat::Mjpeg
-            && !cfg_snap.show_preview
-            && no_transform
-            && no_effects
-        {
-            let _ = v4l2.write_raw(&jpeg_bytes);
+        if is_mjpeg && !cfg_snap.show_preview && no_transform && no_effects {
+            if let Ok(mut slot) = grade_slot.lock() {
+                *slot = Some(GradedJob {
+                    rgb: Vec::new(),
+                    w: target_w,
+                    h: target_h,
+                    raw_jpeg: Some(jpeg_bytes),
+                    frame_idx: frame_counter,
+                });
+            }
+            let (lock, cvar) = &*grade_signal;
+            if let Ok(mut r) = lock.lock() {
+                *r = true;
+                cvar.notify_one();
+            }
         } else if let Ok(mut dyn_img) =
             image::load_from_memory_with_format(&jpeg_bytes, ImageFormat::Jpeg)
         {
@@ -499,63 +618,33 @@ fn handle_connected(
             let src_w = dyn_img.width();
             let src_h = dyn_img.height();
 
-            if !no_effects {
-                let mut rgb_img = dyn_img.to_rgb8();
-                apply_effects_rgb(
-                    rgb_img.as_mut(),
-                    src_w,
-                    src_h,
-                    &cfg_snap.color,
-                    frame_counter,
-                );
-                dyn_img = DynamicImage::ImageRgb8(rgb_img);
-            }
-
-            if cfg_snap.show_preview {
-                let need_preview = preview_image
-                    .try_lock()
-                    .map(|p| p.is_none())
-                    .unwrap_or(false);
-                if need_preview {
-                    let rgba = dyn_img.to_rgba8();
-                    let color_img = ColorImage::from_rgba_unmultiplied(
-                        [src_w as usize, src_h as usize],
-                        rgba.as_raw(),
-                    );
-                    if let Ok(mut p) = preview_image.lock() {
-                        *p = Some(color_img);
-                    }
-                }
-            }
-
-            let target_w = v4l2.negotiated.width;
-            let target_h = v4l2.negotiated.height;
-
-            if v4l2.negotiated.format == PixelFormat::Mjpeg {
-                if no_transform && no_effects && src_w == target_w && src_h == target_h {
-                    let _ = v4l2.write_raw(&jpeg_bytes);
-                } else {
-                    let resized = if src_w != target_w || src_h != target_h {
-                        dyn_img.resize_to_fill(target_w, target_h, FilterType::Triangle)
-                    } else {
-                        dyn_img
-                    };
-                    let mut jpeg_buf = Vec::new();
-                    let mut enc =
-                        JpegEncoder::new_with_quality(&mut jpeg_buf, cfg_snap.quality);
-                    if enc.encode_image(&resized).is_ok() {
-                        let _ = v4l2.write_raw(&jpeg_buf);
-                    }
-                }
+            let work_img = if src_w != target_w || src_h != target_h {
+                dyn_img.resize_to_fill(target_w, target_h, FilterType::Triangle)
             } else {
-                let rgb_img = if src_w != target_w || src_h != target_h {
-                    dyn_img
-                        .resize_to_fill(target_w, target_h, FilterType::Triangle)
-                        .to_rgb8()
-                } else {
-                    dyn_img.to_rgb8()
-                };
-                let _ = v4l2.write_rgb(rgb_img.as_raw());
+                dyn_img
+            };
+            let work_w = work_img.width();
+            let work_h = work_img.height();
+            let raw_jpeg = if is_mjpeg && no_transform && no_effects && src_w == target_w && src_h == target_h {
+                Some(jpeg_bytes)
+            } else {
+                None
+            };
+            let rgb = work_img.into_rgb8().into_raw();
+
+            if let Ok(mut slot) = grade_slot.lock() {
+                *slot = Some(GradedJob {
+                    rgb,
+                    w: work_w,
+                    h: work_h,
+                    raw_jpeg,
+                    frame_idx: frame_counter,
+                });
+            }
+            let (lock, cvar) = &*grade_signal;
+            if let Ok(mut r) = lock.lock() {
+                *r = true;
+                cvar.notify_one();
             }
 
             if let Ok(mut s) = stats.lock() {
@@ -566,6 +655,14 @@ fn handle_connected(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    {
+        let (lock, cvar) = &*grade_signal;
+        if let Ok(mut r) = lock.lock() {
+            *r = true;
+            cvar.notify_all();
+        }
+    }
+    let _ = grader_handle.join();
     let _ = writer_handle.join();
     let _ = reader_handle.join();
     if let Ok(mut s) = stats.lock() {
