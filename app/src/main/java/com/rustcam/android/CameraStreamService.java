@@ -432,7 +432,7 @@ public class CameraStreamService extends Service {
                             captureSession = session;
                             try {
                                 session.setRepeatingRequest(captureRequestBuilder.build(), null, cameraHandler);
-                            } catch (CameraAccessException ignored) {}
+                            } catch (Exception ignored) {}
                         }
 
                         @Override
