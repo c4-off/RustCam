@@ -2,6 +2,7 @@ mod config;
 mod effects;
 mod protocol;
 mod stream;
+mod tray;
 mod v4l2;
 
 use config::{AppConfig, CameraFacing, ConnectionMode, PixelFormat, Rotation};
@@ -10,8 +11,9 @@ use effects::{
     ShaderEffect, SplineCurve, SELECTIVE_BANDS,
 };
 use eframe::egui;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use stream::{start_stream, ConnectionState, StreamHandle, StreamStats};
+use tray::{spawn_tray, TrayAction};
 use v4l2::{list_v4l2_devices, V4l2DeviceInfo};
 
 const RESOLUTION_PRESETS: &[(&str, u32, u32)] = &[
@@ -36,6 +38,9 @@ struct RustCamApp {
     selected_color_band: Option<usize>,
     selected_curve_channel: usize,
     dragged_curve_point: Option<usize>,
+    tray_rx: mpsc::Receiver<TrayAction>,
+    hidden_to_tray: bool,
+    force_quit: bool,
 }
 
 fn is_virtual_device(dev: &V4l2DeviceInfo) -> bool {
@@ -69,6 +74,8 @@ impl RustCamApp {
             }
         }
 
+        let tray_rx = spawn_tray(cc.egui_ctx.clone());
+
         Self {
             last_sent_config: config.clone(),
             config,
@@ -81,6 +88,9 @@ impl RustCamApp {
             selected_color_band: None,
             selected_curve_channel: 0,
             dragged_curve_point: None,
+            tray_rx,
+            hidden_to_tray: false,
+            force_quit: false,
         }
     }
 
@@ -204,16 +214,50 @@ impl Drop for RustCamApp {
 
 impl eframe::App for RustCamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                TrayAction::ToggleWindow => {
+                    self.hidden_to_tray = !self.hidden_to_tray;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden_to_tray));
+                    if !self.hidden_to_tray {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::ShowWindow => {
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Quit => {
+                    self.force_quit = true;
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.force_quit
+            && self.config.minimize_to_tray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hidden_to_tray = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         if let Ok(mut img_guard) = self.preview_image.lock() {
             if let Some(color_img) = img_guard.take() {
-                match &mut self.preview_texture {
-                    Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.preview_texture = Some(ctx.load_texture(
-                            "cam_preview",
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                if !self.hidden_to_tray {
+                    match &mut self.preview_texture {
+                        Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.preview_texture = Some(ctx.load_texture(
+                                "cam_preview",
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                 }
             }
@@ -447,6 +491,7 @@ impl eframe::App for RustCamApp {
                             ui.checkbox(&mut self.config.flip_v, "Flip V");
                             ui.checkbox(&mut self.config.show_preview, "Preview");
                         });
+                        ui.checkbox(&mut self.config.minimize_to_tray, "Close to tray");
 
                         if let Some(neg) = &stats_snap.negotiated_v4l2 {
                             ui.label(
@@ -1165,6 +1210,13 @@ fn draw_curves_editor(
 }
 
 fn main() -> eframe::Result<()> {
+    // winit 0.30 ignores WINIT_UNIX_BACKEND and checks WAYLAND_DISPLAY directly;
+    // Wayland's set_visible(false) is a no-op, so prefer X11/XWayland when DISPLAY is set.
+    if std::env::var_os("RUSTCAM_FORCE_WAYLAND").is_none() && std::env::var_os("DISPLAY").is_some() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1020.0, 660.0])

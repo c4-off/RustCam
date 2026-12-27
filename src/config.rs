@@ -113,8 +113,14 @@ pub struct AppConfig {
     pub flip_v: bool,
     pub torch: bool,
     pub show_preview: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
     #[serde(default)]
     pub color: ColorConfig,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -135,6 +141,7 @@ impl Default for AppConfig {
             flip_v: false,
             torch: false,
             show_preview: true,
+            minimize_to_tray: true,
             color: ColorConfig::default(),
         }
     }
