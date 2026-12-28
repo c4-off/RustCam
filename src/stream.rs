@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, ConnectionMode, PixelFormat, Rotation};
 use crate::effects::{apply_shaders_and_vignette, BakedColorLut, ColorConfig};
 use crate::protocol::{read_packet, write_packet, MsgType, SetConfigPayload, TelemetryPayload};
+use crate::tracker::HeadTracker;
 use crate::v4l2::{NegotiatedFormat, V4l2Output};
 use egui::ColorImage;
 use image::codecs::jpeg::JpegEncoder;
@@ -427,6 +428,7 @@ fn handle_connected(
     });
 
     let mut frame_counter: u64 = 0;
+    let mut head_tracker = HeadTracker::default();
 
     // Dedicated Color Grading + Preview + V4L2 output thread so grading runs in parallel with JPEG decoding.
     struct GradedJob {
@@ -582,6 +584,7 @@ fn handle_connected(
         let no_transform =
             cfg_snap.rotation == Rotation::Deg0 && !cfg_snap.flip_h && !cfg_snap.flip_v;
         let no_effects = cfg_snap.color.is_identity();
+        let no_track = !cfg_snap.auto_track;
 
         let (target_w, target_h, is_mjpeg) = stats
             .lock()
@@ -589,8 +592,8 @@ fn handle_connected(
             .and_then(|s| s.negotiated_v4l2.as_ref().map(|n| (n.width, n.height, n.format == PixelFormat::Mjpeg)))
             .unwrap_or((cfg_snap.width, cfg_snap.height, cfg_snap.v4l2_format == PixelFormat::Mjpeg));
 
-        // Fast path: raw MJPEG passthrough when preview is off & no transform & no effects
-        if is_mjpeg && !cfg_snap.show_preview && no_transform && no_effects {
+        // Fast path: raw MJPEG passthrough when preview is off & no transform & no effects & no track
+        if is_mjpeg && !cfg_snap.show_preview && no_transform && no_effects && no_track {
             if let Ok(mut slot) = grade_slot.lock() {
                 *slot = Some(GradedJob {
                     rgb: Vec::new(),
@@ -618,14 +621,31 @@ fn handle_connected(
             let src_w = dyn_img.width();
             let src_h = dyn_img.height();
 
-            let work_img = if src_w != target_w || src_h != target_h {
-                dyn_img.resize_to_fill(target_w, target_h, FilterType::Triangle)
+            let work_img = if cfg_snap.auto_track {
+                head_tracker.process_and_resize(
+                    &dyn_img,
+                    cfg_snap.track_zoom,
+                    cfg_snap.track_smooth,
+                    target_w,
+                    target_h,
+                )
             } else {
-                dyn_img
+                head_tracker.reset();
+                if src_w != target_w || src_h != target_h {
+                    dyn_img.resize_to_fill(target_w, target_h, FilterType::Triangle)
+                } else {
+                    dyn_img
+                }
             };
             let work_w = work_img.width();
             let work_h = work_img.height();
-            let raw_jpeg = if is_mjpeg && no_transform && no_effects && src_w == target_w && src_h == target_h {
+            let raw_jpeg = if is_mjpeg
+                && no_transform
+                && no_effects
+                && no_track
+                && src_w == target_w
+                && src_h == target_h
+            {
                 Some(jpeg_bytes)
             } else {
                 None

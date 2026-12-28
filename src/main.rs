@@ -2,6 +2,7 @@ mod config;
 mod effects;
 mod protocol;
 mod stream;
+mod tracker;
 mod tray;
 mod v4l2;
 
@@ -491,7 +492,21 @@ impl eframe::App for RustCamApp {
                             ui.checkbox(&mut self.config.flip_v, "Flip V");
                             ui.checkbox(&mut self.config.show_preview, "Preview");
                         });
-                        ui.checkbox(&mut self.config.minimize_to_tray, "Close to tray");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.config.minimize_to_tray, "Close to tray");
+                            ui.checkbox(&mut self.config.auto_track, "Auto-Track Head (Beta)");
+                        });
+                        if self.config.auto_track {
+                            ui.add(
+                                egui::Slider::new(&mut self.config.track_zoom, 1.0..=2.5)
+                                    .text("Zoom")
+                                    .suffix("x"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.config.track_smooth, 0.02..=0.30)
+                                    .text("Track Smooth"),
+                            );
+                        }
 
                         if let Some(neg) = &stats_snap.negotiated_v4l2 {
                             ui.label(

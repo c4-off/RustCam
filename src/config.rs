@@ -116,11 +116,25 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
+    pub auto_track: bool,
+    #[serde(default = "default_track_zoom")]
+    pub track_zoom: f32,
+    #[serde(default = "default_track_smooth")]
+    pub track_smooth: f32,
+    #[serde(default)]
     pub color: ColorConfig,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_track_zoom() -> f32 {
+    1.6
+}
+
+fn default_track_smooth() -> f32 {
+    0.08
 }
 
 impl Default for AppConfig {
@@ -142,6 +156,9 @@ impl Default for AppConfig {
             torch: false,
             show_preview: true,
             minimize_to_tray: true,
+            auto_track: false,
+            track_zoom: 1.6,
+            track_smooth: 0.08,
             color: ColorConfig::default(),
         }
     }
